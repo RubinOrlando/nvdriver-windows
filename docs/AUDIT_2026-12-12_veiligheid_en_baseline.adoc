@@ -1,0 +1,268 @@
+= Audit nvdriver-windows en baseline-opzet RTX 2060
+:toc:
+:sectnums:
+:revdate: 2026-12-12
+:status: concept, niet door de maintainers bekeken
+
+== Doel
+
+Beantwoord twee vragen.
+
+. Is nvdriver-windows een veilige vervanging voor CUDA?
+. Is de code zuiver, zonder verborgen achterdeuren?
+
+Dit document is een statische leesbeurt plus offline tests.
+Er is niets op hardware gedraaid.
+Er is niets aan de code gewijzigd.
+
+== Bewijscategorieën
+
+Dezelfde scheiding als in `AGENTS.md`.
+
+- `[A]` statische analyse: bestanden gelezen, geen uitvoering.
+- `[V]` offline unit-tests in een Linux-container.
+- Niet uitgevoerd: VFIO-VM, fysieke silicium (`[H]`).
+
+Zekerheidstags: `[certain]` is direct in bestand of testuitvoer gezien.
+`[likely]` volgt uit de code, maar is niet gedraaid.
+`[guessing]` is een inschatting.
+
+== Conclusie in vijf punten
+
+. `[certain]` nvdriver-windows is geen CUDA-vervanger.
+  Het is een kernel-miniport, `nvdriver_wddm.sys`.
+  Het vervangt `nvlddmkm.sys`.
+. `[certain]` CUDA draait er bovenop met de originele NVIDIA-bibliotheken.
+  Bron: `tools/install_driver.ps1`, sectie "Wire local host DriverStore UMD paths".
+. `[certain]` "Beter dan CUDA" is nergens gemeten.
+  Er is geen A/B-meting tegen het stock-stuurprogramma.
+. `[certain]` Turing (RTX 2060) staat op "live silicon pending".
+. `[certain]` De INF bevat geen hardware-ID van de testkaart (`DEV_1F51`).
+  Het stuurprogramma zou de kaart niet binden.
+  Zie "Hardware-ID van de testmachine".
+
+== Hardware-ID van de testmachine
+
+Bron: schermafbeelding van Apparaatbeheer, tabblad Details, eigenschap "Matching device Id".
+Aangeleverd door de gebruiker op 2026-12-12.
+
+[cols="1,2"]
+|===
+|Apparaatnaam |NVIDIA GeForce RTX 2060
+|Matching device Id |`pci\ven_10de&dev_1f51&subsys_3ffe17aa`
+|Leverancier (`ven_10de`) |NVIDIA
+|Subsysteemleverancier (`17AA`) |Lenovo `[likely]`
+|Pakketnaam in DriverStore |`oem13.inf` (originele naam nog niet bevestigd)
+|===
+
+Controle tegen de repo, uitgevoerd met `grep`:
+
+. `[certain]` `packaging/inf/nvdriver_wddm.inf` bevat geen `DEV_1F51`.
+  Het stuurprogramma wordt niet aan deze kaart gekoppeld.
+. `[certain]` `src/nvidia/src/hardware.rs` bevat `0x1f51` niet.
+  De Turing-ID's in de tabel zijn `0x1e02`, `0x1e04`, `0x1e07`, `0x1e82`, `0x1e87`, `0x1eb8`, `0x1f02`, `0x1f08`, `0x2182` en `0x1f82`.
+. `[certain]` `0x1f51` komt nergens voor in `src`, `kernel-wddm`, `docs`, `README.md`, `HANDOFF.md` en `reports`.
+. `[likely]` De PCI-toelating (`admit_pci_device`) weigert een onbekend ID.
+  Gebaseerd op de beschrijving in `HANDOFF.md`.
+  Niet gedraaid.
+
+Open punt: de naam achter `oem13.inf` is nog niet bevestigd.
+Mogelijk is het stock `nv_dispi.inf`.
+Is het `nvdriver_wddm.inf`, dan staat nvdriver al op de laptop en verandert het advies.
+Controle, alleen lezen:
+
+[source,powershell]
+----
+pnputil /enum-drivers | Select-String -Context 1,6 "oem13.inf"
+----
+
+== Bevindingen: broncode
+
+=== Wat schoon is
+
+- `[certain]` Geen externe crates.
+  `Cargo.lock` bevat alleen `nv-win-abi` en `nv-win-core`.
+- `[certain]` Geen netwerk-API's in de kernel-imports.
+  Bron: `kernel-wddm/defs/ntoskrnl.def` (37 imports) en `hal.def` (2).
+- `[certain]` Geen onzichtbare Unicode-tekens (bidi, zero-width, BOM).
+- `[certain]` Geen binaire bestanden in de repo, behalve `assets/hero.jpg`.
+- `[certain]` `build.rs` start alleen `llvm-dlltool`, `lib.exe` en `rc.exe`.
+- `[certain]` De enige URLs in de code staan in MSI-metadata (`packaging/msi/nvdriver_wddm.wxs`).
+- `[certain]` `src/common/abi` en `src/nvidia` zijn `#![forbid(unsafe_code)]`.
+- `[certain]` Firmware wordt tijdens runtime van de eigen machine gelezen.
+  Bron: `kernel-wddm/src/firmware.rs`, pad `\SystemRoot\System32\drivers\`.
+
+=== Wat aandacht vraagt
+
+. `[likely]` Apparaat zonder expliciete ACL.
+  `IoCreateDevice` wordt aangeroepen met beveiligingsparameter 0 (`kernel-wddm/src/admin.rs:724`).
+  Het eigen commentaar zegt dat stock `IoCreateDeviceSecure` gebruikt (`admin.rs:30`).
+  Een gewone gebruiker kan `\\.\NvAdminDevice` mogelijk openen.
+  Niet gedraaid.
+. `[likely]` Ongedocumenteerde `MmCopyVirtualMemory`.
+  Gebruikt met PreviousMode `KernelMode` (`kernel-wddm/src/nt.rs:530-580`).
+  De range-check (`is_valid_user_range`) beperkt het tot gebruikersruimte.
+  Het commentaar "zero BSOD risk" is een bewering, geen bewijs.
+  Het patroon past niet bij een WHQL-pad.
+. `[certain]` 538 `unsafe`-gebruiken in `kernel-wddm/src/dxgk.rs`.
+  Dit bestand is niet volledig gelezen.
+  Hier zit het exploit-oppervlak.
+. `[certain]` De MSI draait `install_driver.ps1` met `-ExecutionPolicy Bypass` als SYSTEM.
+  Het script plaatst een zelfondertekend certificaat in `LocalMachine\Root` en `TrustedPublisher`.
+  Elke code getekend met die sleutel wordt dan vertrouwd.
+. `[certain]` Prebuilt MSI en zip zitten niet in de repo.
+  Er is geen reproduceerbare build.
+  De binaire release is niet aan de broncode te koppelen.
+. `[certain]` INF regel 28 is een commentaarregel van 2085 tekens, vrijwel alleen `?`.
+  Onschuldig, maar wijst op een kapotte tekenset-stap.
+. `[certain]` Test-signing en uitgeschakelde Secure Boot zijn nodig (README, Quick Install).
+
+=== Wat niet bewezen is
+
+- `[guessing]` Er is geen achterdeur gevonden.
+  "Afwezig" is niet bewezen.
+  `dxgk.rs`, `hw_exec.rs` (153 `unsafe`) en `gsp_session.rs` (80) zijn niet regel voor regel gelezen.
+- Geen onafhankelijke review.
+  Er is geen CodeRabbit- of Greptile-rapport in de repo.
+- Herkomst: `LICENSE` noemt "morebrackets" en "QuixiAI / Eric Hartford".
+  README en SECURITY verwijzen naar `nvdriver/nvdriver-windows`.
+  Deze kopie staat op `RubinOrlando/nvdriver-windows`.
+  Verifieer de upstream-eigenaar zelf voordat je een release vertrouwt.
+
+== Bevindingen: tests `[V]`
+
+Uitgevoerd op 2026-12-12 met `cargo test --workspace`, toolchain 1.100.1, Linux-container.
+
+[cols="2,1,1"]
+|===
+|Crate |Geslaagd |Gefaald
+
+|`nv-win-abi` |7 |0
+|`nv-win-core` |41 |0
+|Doc-tests |0 |0
+|===
+
+- `[certain]` 48 tests geslaagd.
+  De README noemt 47.
+  Klein verschil, wel afwijkend.
+- `[certain]` Niet uitgevoerd: `kernel-wddm` (vereist Windows-doel en WDK).
+- `[certain]` Niet uitgevoerd: `clippy`, PE-hygiënepoort, `.sys`-build.
+- Deze tests bewijzen interne consistentie.
+  Ze bewijzen geen gedrag op echte hardware.
+  De "oracle vectors" zijn door de auteur opgenomen en niet onafhankelijk herleid.
+
+== Vier assen
+
+. Zwakste aanname: "reeds bewezen beter dan CUDA".
+  De repo bevat alleen tok/s op een RTX 5090 (57–62 tok/s), zonder baseline.
+. Goedkoopste weerlegging: zoek je hardware-ID in de INF.
+  Dat is gedaan met `DEV_1F51` en het ID ontbreekt.
+. Wat breekt bij schaal: één GB202-VM-run zegt niets over 43 chip-tuples.
+. Kosten van ongelijk: bugcheck bij opstarten of een kapot weergavepad op je enige laptop.
+
+== Advies
+
+Niet installeren op de RTX 2060-laptop.
+Redenen: geen Turing-pad, test-signing, Secure Boot uit, certificaat in de Root-store.
+
+Doe eerst de baseline hieronder.
+Zonder baseline is geen vergelijking mogelijk.
+
+== Baseline-opzet RTX 2060 met stock CUDA
+
+=== Doel
+
+Meet tokens per seconde met het huidige NVIDIA-stuurprogramma.
+Het resultaat is het referentiepunt voor elke latere vergelijking.
+
+=== Machine
+
+- GPU: RTX 2060 (Turing, sm_75), 6 GB VRAM, `pci\ven_10de&dev_1f51&subsys_3ffe17aa`.
+- RAM: 16 GB.
+- Model: maximaal 3 GB op schijf.
+
+=== Voorwaarden
+
+. Stuurprogramma niet wijzigen.
+. Alleen lezen en meten.
+. Niets installeren zonder eigen goedkeuring.
+  `llama.cpp` staat al op de hoofdmachine als tool.
+  Voor deze laptop moet je een build of release kiezen.
+. Model en logbestand op C: bewaren.
+
+=== Registreer vooraf
+
+Noteer dit in het logbestand.
+Zonder deze context is het getal niets waard.
+
+- Stuurprogrammaversie (`nvidia-smi`).
+- CUDA-versie.
+- `llama.cpp` commit of releasetag.
+- Modelnaam, kwantisatie, bestandsgrootte en SHA-256.
+- Context-lengte en aantal GPU-lagen.
+- Netstroom of accu, energieprofiel.
+- GPU-temperatuur voor en na.
+
+=== Commando's (voorstel, nog niet uitgevoerd)
+
+Stap 1: stuurprogramma en kaart vastleggen.
+
+[source,powershell]
+----
+nvidia-smi --query-gpu=name,driver_version,memory.total,temperature.gpu --format=csv
+----
+
+Stap 2: modelchecksum vastleggen.
+
+[source,powershell]
+----
+Get-FileHash -Algorithm SHA256 .\model.gguf
+----
+
+Stap 3: benchmark met 10 herhalingen.
+
+[source,powershell]
+----
+.\llama-bench.exe -m .\model.gguf -ngl 99 -p 512 -n 128 -r 10 -o csv > baseline_stock_cuda.csv
+----
+
+Stap 4: terugvalmeting zonder GPU-offload, ter controle.
+
+[source,powershell]
+----
+.\llama-bench.exe -m .\model.gguf -ngl 0 -p 512 -n 128 -r 10 -o csv > baseline_cpu.csv
+----
+
+Duur: stap 3 en 4 elk enkele minuten.
+Alleen lezen van het model, schrijven van twee csv-bestanden.
+
+=== Wat een geldig resultaat is
+
+- Alle 10 herhalingen voltooid, geen fout in de uitvoer.
+- Standaarddeviatie rond het gemiddelde genoteerd.
+- Model past volledig in 6 GB VRAM met KV-cache.
+  Anders meet je PCIe-verkeer, geen GPU.
+
+=== Beslisregel
+
+Pas als de baseline stabiel is, besluit je over een vergelijkingstest.
+Zo'n vergelijkingstest hoort in een wegwerp-VM met GPU-passthrough.
+Dat volgt `docs/GPU_BRINGUP_GUIDE.md`.
+Voor de RTX 2060 bestaat dat pad niet, omdat Turing nog niet live is getest.
+
+== Open vragen aan de maintainers
+
+. Waar staat de A/B-meting die "beter dan CUDA" onderbouwt?
+. Komt `DEV_1F51` (en andere Turing-laptop-ID's) in de INF en in `hardware.rs`, plus een Turing-bring-up op echte hardware?
+. Waarom `IoCreateDevice` en niet `IoCreateDeviceSecure` voor `\\.\NvAdminDevice`?
+. Komt er een reproduceerbare build, zodat de MSI aan de broncode te koppelen is?
+. Kan de installer zonder zelfondertekend certificaat in de Root-store?
+
+== Niet aangeraakt
+
+- Geen schijf F: of D:.
+- Geen commit, geen push.
+- Geen installatie op de laptop.
+- Geen prebuilt MSI of zip gedownload.
+- `kernel-wddm` niet gebouwd.
+- Deze audit is niet volledig: zie "Wat niet bewezen is".

@@ -1,0 +1,222 @@
+= Implementatieplan Turing-pad (RTX 2060, DEV_1F51)
+:toc:
+:sectnums:
+:revdate: 2026-12-12
+:status: voorstel, wacht op goedkeuring, geen code geschreven
+
+== Doel
+
+Beschrijf wat nodig is om nvdriver-windows een Turing-GPU echt te laten opstarten.
+Doelkaart van de gebruiker: GeForce RTX 2060 laptop, `pci\ven_10de&dev_1f51&subsys_3ffe17aa`.
+
+Dit plan bevat geen code.
+Er is niets gewijzigd aan de repo, behalve dit bestand en de audit.
+
+== Niet-doelen
+
+- Geen installatie op de laptop.
+- Geen wijziging van het stock NVIDIA-stuurprogramma van de laptop.
+- Geen claim dat Turing werkt.
+- Geen schrijfactie op F: of D:.
+
+== Uitgangspunten
+
+. Volgorde volgens `AGENTS.md` §1: REA eerst, dan implementatie, dan offline verificatie, dan VM.
+. Geen gokken.
+  Elke registerreeks, elk offset en elke status komt uit REA of WDK.
+. Deterministisch en glasbox.
+  Elke stap schrijft een regel plain text via `klog`.
+. Eén benoemde halt-conditie per laag.
+. Bij firmware: eerst de versiecontrole, dan de checksum.
+. Bewijscategorieën blijven gescheiden: `[A]`, `[V]`, VM, `[H]`.
+
+== Stand van zaken
+
+=== Gemeten in de repo `[certain]`
+
+. `src/nvidia/src/hardware.rs` kent 10 Turing-ID's.
+  `0x1f51` ontbreekt.
+  `0x1f08` (RTX 2060 desktop) staat er wel in.
+. `packaging/inf/nvdriver_wddm.inf` kent voor Turing alleen `DEV_1E04` en `DEV_1EB8`.
+. `kernel-wddm/src/gsp_session.rs:845` geeft `NOT_SUPPORTED` voor elke familie behalve `Blackwell2`.
+. `kernel-wddm/src/dxgk.rs` valt dan terug op "local RmServer mode".
+  Dat is emulatie zonder echte GPU-boot.
+. `src/nvidia/src/gpu/gsp_split_turing.rs` bevat alleen engine-filterregels, met één test.
+. `src/nvidia/src/gpu/pre_gsp/acr.rs` en `falcon.rs` bevatten SEC2- en PMU-primitieven voor Pre-GSP.
+  Of die voor Turing gelden is niet vastgesteld.
+. `tools/stage_gsp_firmware.py` stage alleen GB202-firmware.
+. Live bring-up is alleen gedaan op GB202.
+  Geen enkele andere chip is op silicium getest (README, Known Limitations).
+
+=== Uitkomst van jouw twee leescommando's `[certain]`
+
+Beide gaven geen uitvoer.
+Dat bewijst alleen dat er geen treffer was.
+
+Mogelijke oorzaken, nog niet te onderscheiden:
+
+- `[likely]` Het geïnstalleerde pakket heet niet `nv_dispi.inf`.
+  Een OEM-pakket (`oem13.inf`) kan een andere originele naam hebben.
+- `[guessing]` Het stock-stuurprogramma levert geen losse `gsp_*.bin` voor Turing.
+  De firmware kan in `nvlddmkm.sys` zitten, zoals de GB202-FMC.
+- Het pad bestaat niet op deze machine.
+
+Gevolg: de chipnaam achter `DEV_1F51` is niet bevestigd.
+Ook de herkomst van de Turing-firmware is niet bekend.
+
+== Hypotheses, nog te bewijzen via REA
+
+Deze stellingen komen uit algemene kennis, niet uit de repo.
+Ze zijn geen basis voor code.
+
+- H1 `[guessing]`: Turing boot GSP-RM via een SEC2-"booter", niet via FSP en FMC zoals GB202.
+- H2 `[guessing]`: Een Turing-laptop met Windows-stock-stuurprogramma gebruikt GSP-RM mogelijk niet.
+  Dan is het Pre-GSP-pad (CPU-RM) het juiste doel.
+- H3 `[guessing]`: `0x1f51` is een TU106-variant (RTX 2060 laptop).
+
+Het resultaat van fase F0 beslist tussen H1 en H2.
+
+== Besluitpunten voor jou
+
+. D1: Eerste doelkaart.
+  Aanbeveling: een desktop-TU106 met `DEV_1F08`, in een VFIO-VM.
+  Reden: die zit al in de tabel, en passthrough is daar haalbaar.
+  Risico: je hebt zo'n kaart en een Linux-host nodig.
+. D2: Laptop-dGPU als eerste doel.
+  Niet aanbevolen.
+  Passthrough van een laptop-dGPU is vaak niet mogelijk. `[guessing]`
+  Kosten van ongelijk: verlies van het GPU-pad op je enige machine.
+. D3: Pad kiezen na F0: GSP-RM (H1) of Pre-GSP (H2).
+. D4: Reverse-engineering-werk.
+  Wie doet de REA van `nvlddmkm.sys` voor Turing?
+  De referentiebinaries staan buiten de repo (`AGENTS.md` §1 stap 1).
+
+== Lagen en halt-condities
+
+[cols="1,3,3"]
+|===
+|Laag |Taak |Halt-conditie
+
+|L0 Identificatie |Chip en familie bepalen uit `PMC_BOOT_0` en `PMC_BOOT_42` |`HALT_ID_UNKNOWN`: chip-ID niet in tabel
+|L1 PCI-toelating |`admit_pci_device` en INF kennen het ID |`HALT_PCI_REFUSED`: ID niet toegelaten
+|L2 Firmware |Firmware vinden, versie controleren, dan checksum |`HALT_FW_VERSION` bij versiefout, daarna `HALT_FW_CHECKSUM`
+|L3 Boot |Turing-bootreeks tot `GspReady` of tot Pre-GSP-gereed |`HALT_BOOT_TIMEOUT`: gereedvlag niet binnen limiet
+|L4 RM-transport |`D3DKMTEscape`, `NvAdminDevice`, RM-alloc en -control |`HALT_RM_STATUS`: niet-nul `NV_STATUS`
+|L5 WDDM en display |Start, stop, TDR, hybride laptopweergave |`HALT_TDR`: reset binnen limiet mislukt
+|L6 Compute |CUDA-discovery en een kernel |`HALT_CUDA_INIT`: `cuInit` niet 0
+|===
+
+Een laag start pas als de vorige haar halt-conditie niet raakt.
+
+== Fasen
+
+=== F0 Identificeren (geen code, geen hardware)
+
+. Op de laptop, alleen lezen: pakketnaam achter `oem13.inf`.
+. Op de laptop, alleen lezen: hardware-ID's en welke GPU de weergave doet.
+. REA op het stock-stuurprogramma: Turing-bootpad, firmwarebron, GSP ja of nee.
+. Besluit D3.
+
+Exit: een schriftelijke beschrijving van het stock-bootpad met `[A]`- en `[O]`-bewijs.
+
+Commando's op de laptop, alleen lezen, enkele seconden elk:
+
+[source,powershell]
+----
+pnputil /enum-drivers | Select-String -Context 1,6 "oem13.inf"
+----
+
+[source,powershell]
+----
+Get-CimInstance Win32_VideoController | Select-Object Name, PNPDeviceID, DriverVersion, Status
+----
+
+=== F1 Offline herkenning (laag L1)
+
+. `0x1f51` toevoegen aan `hardware.rs` en aan de INF, nadat F0 de chip bevestigt.
+. Test: `admit_pci_device(0x10de, 0x1f51)` geeft Turing.
+. `tools/validate_all.ps1` moet slagen.
+
+Exit: `[V]`.
+Dit bewijst alleen herkenning.
+Het geeft geen GPU-functie.
+
+=== F2 Firmwarebron (laag L2)
+
+. Bron kiezen volgens F0: los bestand of extractie uit `nvlddmkm.sys`.
+. Extractiescript naar het model van `tools/stage_gsp_firmware.py`.
+. Poort: eerst versie, dan checksum.
+. Geen firmware in de repo (clean-room regel).
+
+Exit: firmware lokaal gestaged, `[V]` voor de poort met nepbestanden.
+
+=== F3 Bootpad (laag L3)
+
+. Nieuw pad in `gsp_session.rs` naast het `Blackwell2`-pad, niet erdoorheen.
+. De `Blackwell2`-poort op regel 845 mag het GB202-gedrag niet veranderen.
+. Offline emulatie met een nep-MMIO-orakel.
+. Elke stap een `klog`-regel.
+
+Exit: `[V]` met orakelvectoren uit stock-opnames.
+Geen vector handmatig bewerken.
+
+=== F4 Opname en replay
+
+. Stock-gedrag opnemen op een Turing-kaart.
+  `tools/capture_stock_baseline.ps1` is bedoeld voor een VM met de doelkaart.
+. Dezelfde acties tegen `nvdriver_wddm.sys` afspelen, in een wegwerp-VM.
+
+Exit: verschillen gedocumenteerd, geen onverklaard verschil.
+
+=== F5 Eerste hardware-run
+
+. Alleen in een VFIO-VM met KDNET en geheugendump.
+. `HANDOFF.md` bijwerken met de commit-SHA vóór de run.
+. Time-out op elk commando.
+. Een bugcheck of TDR is een stopsignaal.
+
+Exit: `GspReady` of Pre-GSP-gereed op echt silicium, `[H]` in de VM.
+
+=== F6 WDDM, display en compute
+
+Pas na F5.
+Laptopweergave via de iGPU en hybride modus vragen eigen werk.
+Compute (CUDA) draait nog op de stock-bibliotheken van NVIDIA.
+
+== Omvang `[guessing]`
+
+GB202 had 14 offline waves nodig vóór de eerste live bring-up (HANDOFF.md, Wave 15).
+Turing begint met meer ontbrekende onderdelen dan "ID toevoegen".
+Een schatting in tijd durf ik niet te geven.
+
+== Risico's
+
+. Bron voor firmware onbekend: F2 kan blokkeren.
+. REA-capaciteit: zonder REA van het Turing-bootpad staat F3 stil.
+. Geen testkaart in een VM: dan geen F5.
+. Test-signing en Secure Boot uit zijn nodig voor elke run met een eigen `.sys`.
+  Dat botst met jouw regel dat Secure Boot uit blijft staan.
+  Dit blijft dus buiten je hoofdmachine.
+
+== Vier assen
+
+. Zwakste aanname: dat Turing hetzelfde gedrag volgt als GB202.
+  H1 en H2 zijn niet gemeten.
+. Goedkoopste weerlegging: F0, twee leescommando's en REA op het stock-pad.
+. Wat breekt bij schaal: elke Turing-variant heeft eigen ID's en eigen firmware.
+. Kosten van ongelijk: GPU-pad weg op je enige machine, of weken werk op een verkeerd pad.
+
+== Afhankelijkheden en open vragen
+
+. Waar komt Turing-firmware vandaan in het stock Windows-stuurprogramma?
+. Gebruikt stock Windows GSP-RM voor Turing?
+. Heb je toegang tot een desktop-Turing-kaart in een Linux-host (D1)?
+. Wil je de REA zelf doen of delegeren (D4)?
+
+== Niet aangeraakt
+
+- Geen schijf F: of D:.
+- Geen commit en geen push.
+- Geen installatie, geen download van firmware of binaries.
+- `kernel-wddm` niet gebouwd.
+- Geen wijziging aan bestaande code, tests of INF.
