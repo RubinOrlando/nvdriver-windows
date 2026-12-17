@@ -1,0 +1,193 @@
+= Audit KUDA voor RTX 5070 Ti Mobile
+:toc:
+:sectnums:
+:revdate: 2026-12-17
+:status: concept, statische audit, niet door de maintainers bekeken
+
+== Doel
+
+Twee vragen over KUDA van MisaZhu.
+
+. Bevat de code verborgen netwerkaanroepen, telemetrie, obfuscatie of een backdoor?
+. Werkt KUDA op een GB205M (`10de:2f58`, sm_120) onder CachyOS met het stock NVIDIA-stuurprogramma?
+
+Alles is gelezen, niets is gebouwd of uitgevoerd.
+Er is niets geïnstalleerd.
+De nulmeting staat in `docs/BASELINE_2026-12-17_rtx5070ti_cachyos_stock_cuda.adoc` (branch `orl/baseline-5070ti-cachyos`, commit `c78e9b6`).
+
+== Bron en versies
+
+KUDA staat niet in `MisaZhu/ewokos` zelf.
+Die repo bevat alleen documentatie.
+De code zit in twee submodules.
+
+[cols="2,3,3"]
+|===
+| Repo | Commit | Inhoud
+
+| `MisaZhu/ewokos`
+| `d3df9c13b4886418858ba72c4b3241e3df716f7f`
+| Alleen documentatie (`docs/wiki/28-kuda.md`).
+
+| `MisaZhu/ewokos.projects`
+| `22b3377910321e9453a1d5fc8a6e350b90d5a14b`
+| `kuda/` (kern, CPU-simulator, ops) en `kudacc/`.
+
+| `MisaZhu/ewokos.hardwares`
+| `95cc85fb25e8e34cee9800229294dc487ce6e4ee`
+| BSP-backends per bord (`raspi5`, `qcom/8gen3`, `nvidia/orin.nano`, `zhihe/a210`, `spacemit/k3`).
+|===
+
+Alle drie zijn ondiepe klonen (`--depth 1`).
+De geschiedenis is niet gecontroleerd.
+
+== Beveiligingsbevindingen
+
+Methode: `grep` over `ewokos.projects/kuda` en alle `*/system/libs/kuda`- en `ga10b`-mappen in `ewokos.hardwares`.
+Dat zijn ongeveer 65.000 regels C, header, shader en script.
+Ik heb niet alle regels gelezen. `[certain]` betekent hier: de zoekopdracht vond niets, en niet: er is bewezen niets.
+
+- Geen `socket`, `connect`, `getaddrinfo`, `curl`, `wget` of `inet_*` in de KUDA-kern of de BSP-backends. `[certain]` voor het gezochte patroon.
+  (grep, `ewokos.projects` `22b3377`, `ewokos.hardwares` `95cc85f`)
+- Geen telemetrie-, analytics- of beacon-code gevonden. `[likely]`, want dit is een trefwoordzoektocht.
+- Geen `system()`, `popen()` of `dlopen()` in KUDA. `[certain]` voor het patroon.
+  `fork()` en `execl()` komen één keer voor in `ga10b/test/test_takeover.c`. Dat is een testbestand voor het Jetson-bord.
+- Geen `base64`, `eval`, lange hex-blobs of andere obfuscatie in de broncode. `[certain]` voor het patroon.
+- `getenv()` leest alleen tuning- en debugvariabelen (`KUDA_*`, `K3_*`, `LLM_DBG`, `ADRENO_ENABLE`). Geen geheimen, geen paden naar inloggegevens.
+- Eén netwerkpunt bij bouwen, niet bij draaien: `hardwares/zhihe/a210/system/libs/kuda/fetch-torq-tile/CMakeLists.txt` haalt TORQ-Tile op van GitHub, vastgepind op commit `e3fccdf5464c91ba0e2a59bc29b6b912247a81f2`. Het staat uit tenzij je `TORQ_AUTO_FETCH=1` zet. Niet relevant voor jouw machine.
+- Voorgebouwde binaire bestanden zitten in de repo en zijn niet uit de broncode te controleren. `[certain]` dat ze bestaan:
+  - `kuda/cubin/ops.cubin`, `ops.fatbin`, `ops.kfatbin`, `vectorAdd.fatbin`, `vectorAdd.sm_87.cubin`
+  - `ga10b/kernels/pgl_geom.sm_87.cubin`
+  - Firmware voor Qualcomm en Jetson onder `hardwares/*/firmware/` (niet doorgelicht)
+  - In de cubins vond `strings` geen URL, shellopdracht of netwerkterm. Dat bewijst geen onschuld van de machinecode zelf.
+- SHA-256 (eerste 16 tekens, `sha256sum`): `ops.cubin` `18f57b32bac0bf8b`, `ops.kfatbin` `0282cd2312135365`, `vectorAdd.sm_87.cubin` `08874de5ac1c8672`.
+
+Conclusie beveiliging: `[likely]` geen verborgen netwerk, telemetrie of obfuscatie in de KUDA-broncode.
+De voorgebouwde cubins en firmware blijven onbewezen.
+Ik heb `kudacc` en de Python/vLLM/PyTorch-projecten niet doorgelicht.
+
+== Compatibiliteit met RTX 5070 Ti Mobile
+
+KUDA is geen laag bovenop het Linux NVIDIA-stuurprogramma.
+Het is een eigen driver-API voor het hobby-OS EwokOS.
+Elke backend praat rechtstreeks met de hardware van één bord.
+
+- Backends: Adreno 690, VideoCore (raspi5), Jetson Orin Nano (GA10B, sm_87), SpacemiT K3 en XuanTie A210. `[certain]`
+  (`docs/wiki/28-kuda.md`, mapnamen in `ewokos.hardwares`)
+- Geen backend voor een desktop- of laptop-RTX met PCIe. `[certain]`
+  Geen treffer voor `sm_120`, `blackwell` of `GB20` in `ewokos.projects/kuda`.
+- De meegeleverde cubins zijn sm_87 (Ampere, Jetson). `[certain]`
+  (bestandsnamen, `readelf` e_flags `0x6005704`, README van `kudacc`)
+  SASS voor sm_87 draait niet op sm_120. Er is geen PTX-JIT. (`kuda/README.md`)
+- De Orin-backend (`ga10b`) schrijft zelf naar GPU-registers via `/dev/gpu` in EwokOS. Dat bestaat niet op Linux. `[likely]`
+- De CPU-simulatorbackend (`backend_sim.c`) en de hosttests draaien zonder GPU. `[certain]`
+  (`scripts/run_host_tests.sh`: "No EwokOS cross-toolchain or GPU hardware needed")
+  Daarmee zou KUDA op jouw laptop alleen op de CPU rekenen.
+
+Conclusie compatibiliteit: `[certain]` KUDA gebruikt jouw RTX 5070 Ti niet. Alleen de CPU-simulator zou werken.
+Het levert dus geen GPU-versnelling en geen vergelijkbaar getal met de baseline van `llama-bench`.
+
+== Vier assen
+
+. Zwakste aanname: dat een trefwoordzoektocht verborgen gedrag vindt. Een bedreiging in machinecode of in de ontbrekende geschiedenis ziet `grep` niet.
+. Goedkoopste weerlegging: lees `libs/kuda/src/module.c`, `cubin.c` en `fatbin.c` volledig. Dat zijn de plekken waar externe bytes binnenkomen.
+. Wat breekt bij schaal: bij elk nieuw bord komt nieuwe BSP-code en meer firmware. De audit dekt dan niet meer wat je draait.
+. Kosten van ongelijk: bij alleen lezen nihil. Laad je later een cubin of firmware op echte hardware, dan kost een fout je een GPU-reset.
+
+== Voorstel voor jou, nog niet uitgevoerd
+
+Doel: meten wat KUDA op jouw systeem doet en wat niet.
+Je draait de eigen hosttests van KUDA op de CPU-simulator.
+Die tests lezen alleen een paar bestanden in de repo en schrijven in een tijdelijke map.
+Geen `sudo`, geen installatie, niets op F:, geen GPU-stuurprogramma geraakt.
+
+Voorwaarden:
+
+. `cc` bestaat al (stap 2). Ontbreekt het, dan stop je (`HALT_ENV_ONBEKEND`) en vraag je mij.
+. De test draait in een netwerkloze namespace (`unshare -rn`). Probeert de code toch het netwerk te gebruiken, dan mislukt dat zichtbaar.
+. De GPU wordt meegelezen. Verwacht: geen KUDA-proces op de GPU.
+
+Stap 1: pinned klonen, alleen lezen.
+Duur: ongeveer een minuut, ruim 700 MB download.
+Schrijft naar `$HOME/bench/kuda/`.
+
+[source,fish]
+----
+set ts (date +%Y%m%dT%H%M%S)
+mkdir -p $HOME/bench/kuda/$ts
+cd $HOME/bench/kuda/$ts
+git clone https://github.com/MisaZhu/ewokos.projects
+git -C ewokos.projects checkout 22b3377910321e9453a1d5fc8a6e350b90d5a14b
+git -C ewokos.projects rev-parse HEAD | tee head.txt
+----
+
+Stop als de hash niet `22b3377910321e9453a1d5fc8a6e350b90d5a14b` is.
+
+Stap 2: omgeving vastleggen.
+Duur: enkele seconden.
+Leest alleen.
+
+[source,fish]
+----
+begin
+    echo "== cc"; command -v cc; cc --version | head -1
+    echo "== userns"; unshare -rn true; and echo ok
+    echo "== gpu"; nvidia-smi --query-gpu=name,driver_version,temperature.gpu,utilization.gpu --format=csv
+end 2>&1 | tee env.txt
+----
+
+Stap 3: tests uitvoeren zonder netwerk, GPU meelezen.
+Duur: waarschijnlijk onder een minuut, de tests compileren eerst.
+Schrijft alleen in de tijdelijke map van het script en in `$HOME/bench/kuda/<ts>`.
+
+[source,fish]
+----
+nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,power.draw --format=csv -l 1 > sensors.csv &
+set sensor_pid $last_pid
+cd ewokos.projects/kuda
+time unshare -rn sh scripts/run_host_tests.sh > ../../kuda_tests.log 2>&1
+echo "exit=$status" | tee ../../kuda_exit.txt
+kill $sensor_pid
+tail -30 ../../kuda_tests.log
+----
+
+Stap 4: geheugen- en undefined-behaviorcontrole.
+Duur: iets langer dan stap 3.
+
+[source,fish]
+----
+env KUDA_SANITIZE=1 unshare -rn sh scripts/run_host_tests.sh > ../../kuda_sanitize.log 2>&1
+echo "exit=$status"
+tail -15 ../../kuda_sanitize.log
+----
+
+Stap 5: GPU-gebruik beoordelen.
+Duur: een seconde.
+
+[source,fish]
+----
+cd ../..
+awk -F', ' 'NR>1 {gsub(/ %/,"",$2); if ($2+0>m) m=$2+0} END {print "max GPU-util %:", m}' sensors.csv
+----
+
+Verwachting, vooraf vastgelegd:
+
+- `[likely]` Alle tests slagen op de CPU-simulator.
+- `[likely]` Maximale GPU-utilisatie blijft rond 0 procent, op achtergrondwerk na.
+- `[certain]` De test laadt `vectorAdd.sm_87.cubin`. De simulator voert die niet als SASS uit op jouw GPU. Wat hij wél doet, lees je in het log.
+
+Een andere uitkomst weerlegt mijn conclusie.
+Stuur me dan `kuda_tests.log`, `kuda_exit.txt` en `sensors.csv`.
+
+Beslisregel voor meerwaarde:
+KUDA heeft pas meerwaarde op jouw systeem als een test een GPU-kernel op de RTX 5070 Ti uitvoert.
+Zonder dat is de CPU-simulator geen alternatief voor stock CUDA.
+Vergelijk met de baseline pas als daarvoor een zinvolle meting bestaat (`llama-bench`, `docs/BASELINE_2026-12-17_rtx5070ti_cachyos_stock_cuda.adoc`).
+
+== Niet aangeraakt
+
+- Niets gebouwd, niets uitgevoerd, niets geïnstalleerd.
+- `kudacc`, `PyTorch`, `vLLM`, `llm` en firmwarebestanden niet geanalyseerd.
+- Geen geschiedenis gecontroleerd (ondiepe klonen).
+- Geen bestand op F: aangeraakt.
+- Dit document is niet gecommit.
