@@ -1,0 +1,242 @@
+= Baseline RTX 5070 Ti Mobile op CachyOS met stock CUDA
+:toc:
+:sectnums:
+:revdate: 2026-12-17
+:status: concept, nog niet uitgevoerd, niet door de maintainers bekeken
+
+== Doel
+
+Meet tokens per seconde met het huidige NVIDIA-stuurprogramma op de hoofdmachine.
+Het resultaat is de nulmeting voor elke latere vergelijking.
+Zonder nulmeting is "sneller dan CUDA" niet te testen.
+
+Dit document meet alleen.
+Het laadt geen `nvdriver`, wijzigt geen module en installeert niets.
+
+== Waarom nu
+
+Een vergelijking met `nvdriver` kan pas na deze meting.
+Voor jouw kaart bestaat geen bewijs op silicium (zie <<Context>>).
+De baseline sluit vandaag en kost geen risico.
+
+== Context
+
+Bron voor elk punt staat tussen haakjes.
+Alles wat niet gemeten is, staat als zodanig gemarkeerd.
+
+- Machine: Lenovo 83LU.
+  (opgave gebruiker)
+- GPU: GB205M, `10de:2f58`, subsysteem `17aa:803f`, `Kernel driver in use: nvidia`.
+  (`lspci -nnk -d 10de:`, gemeten 2026-12-17)
+- Stuurprogramma: 620.85.02, 12227 MiB.
+  (`nvidia-smi`, gemeten 2026-12-17)
+- iGPU: Intel Arrow Lake-S `8086:7d67` op `00:02.0`.
+  (`lspci -nn`, gemeten)
+  Beeld loopt waarschijnlijk via de iGPU. `[likely]`, nog niet bevestigd.
+- OS en shell: CachyOS, fish, Konsole.
+  (opgave gebruiker)
+- Kernelversie: nog niet verzameld.
+- Geen bewijs op laptop-silicium voor `nvdriver`.
+  (`docs/50-series-notes.md` in `nvdriver/nvdriver`, commit `297b1ee`: rij "Laptop (5090-5050 Laptop)": "everything" niet geobserveerd)
+
+== Voorwaarden
+
+. Stuurprogramma niet wijzigen.
+. Alleen lezen en meten.
+. Niets installeren zonder eigen goedkeuring.
+  Eerst controleren of `llama-bench` bestaat (stap 1).
+  Bestaat het niet, dan is dat een aparte vraag aan jou.
+. Geen `sudo` nodig voor dit document.
+. Model en logbestanden onder `$HOME/bench/` op Linux bewaren.
+  Niets schrijven naar de gedeelde NTFS-partitie F:.
+. Netstroom aan en dezelfde energieprofielinstelling voor elke run.
+. Geen andere GPU-zware programma's tijdens de meting.
+
+== Lagen en haltconditie
+
+Elke laag heeft precies één benoemde stopconditie.
+De versiepoort staat vóór de checksumpoort.
+
+[cols="1,3,3"]
+|===
+| Laag | Controle | Haltconditie
+
+| L0 omgeving
+| Stuurprogramma, CUDA en `llama-bench` bestaan en zijn te lezen.
+| `HALT_ENV_ONBEKEND`: een van de drie ontbreekt of geeft een fout.
+
+| L1 versiepoort
+| Versies zijn vastgelegd vóór de run.
+| `HALT_VERSIE_ONBEKEND`: stuurprogramma, CUDA of `llama.cpp`-commit ontbreekt in het logbestand.
+
+| L2 checksumpoort
+| SHA-256 van het model is vastgelegd.
+| `HALT_CHECKSUM_ONBEKEND`: modelbestand heeft geen vastgelegde hash.
+
+| L3 meting
+| 10 herhalingen voltooid zonder fout.
+| `HALT_METING_ONGELDIG`: minder dan 10 herhalingen, een fout in de uitvoer, of het model past niet volledig in VRAM.
+|===
+
+== Registreer vooraf
+
+Noteer dit in het logbestand.
+Zonder deze context is het getal niets waard.
+
+- Kernelversie (`uname -r`).
+- Stuurprogrammaversie en moduletype (propriëtair of open).
+- CUDA-versie.
+- `llama.cpp` commit of releasetag, en met welke CUDA-architectuur gebouwd (verwacht `sm_120`).
+- Modelnaam, kwantisatie, bestandsgrootte en SHA-256.
+- Context-lengte en aantal GPU-lagen.
+- Netstroom of accu, energieprofiel.
+- GPU-temperatuur, kloksnelheid en vermogen voor en na.
+- Welke GPU het scherm aanstuurt.
+
+== Modelkeuze
+
+- VRAM is 11,9 GB nuttig.
+  Model plus KV-cache moeten volledig in VRAM passen.
+- Neem een model van hooguit ongeveer 8 GB op schijf.
+  Dat laat ruimte voor de KV-cache bij 4096 context. `[guessing]`, controleer met `nvidia-smi` tijdens de run.
+- Kies één model en houd het vast voor elke latere vergelijking.
+  Een ander model of andere kwantisatie maakt oude getallen waardeloos.
+
+== Commando's (voorstel, nog niet uitgevoerd)
+
+Alle commando's zijn voor fish.
+Elk commando is alleen-lezen, behalve het schrijven van logbestanden in `$HOME/bench/`.
+
+Stap 0: logmap met tijdstempel maken.
+Duur: een seconde.
+Schrijft alleen een lege map.
+
+[source,fish]
+----
+set ts (date +%Y%m%dT%H%M%S)
+mkdir -p $HOME/bench/$ts
+echo $ts
+----
+
+Stap 1: omgeving vastleggen (L0 en L1).
+Duur: enkele seconden.
+Leest alleen.
+
+[source,fish]
+----
+begin
+    echo "== kernel"; uname -r
+    echo "== driver"; nvidia-smi --query-gpu=name,driver_version,memory.total,temperature.gpu,clocks.sm,power.draw --format=csv
+    echo "== module"; modinfo nvidia | grep -iE '^(version|license|filename)'
+    echo "== cuda"; nvcc --version 2>&1
+    echo "== llama-bench"; command -v llama-bench; llama-bench --version 2>&1
+    echo "== display"; lspci -nn | grep -iE 'vga|3d|display'
+    echo "== power"; cat /sys/class/power_supply/AC*/online 2>/dev/null
+end 2>&1 | tee $HOME/bench/$ts/env.txt
+----
+
+Stop als `command -v llama-bench` niets teruggeeft.
+Dat is `HALT_ENV_ONBEKEND`.
+Vraag dan: bouwen we `llama.cpp` zelf of gebruiken we een release?
+
+Stap 2: modelchecksum vastleggen (L2).
+Duur: enkele seconden voor een model van enkele GB.
+Leest het model.
+
+[source,fish]
+----
+sha256sum $HOME/bench/model.gguf | tee $HOME/bench/$ts/model.sha256
+ls -l $HOME/bench/model.gguf | tee -a $HOME/bench/$ts/model.sha256
+----
+
+Stap 3: sensoren meelezen tijdens de run.
+Dit start een achtergrondproces dat jij zelf stopt.
+Leest alleen.
+
+[source,fish]
+----
+nvidia-smi --query-gpu=timestamp,temperature.gpu,clocks.sm,power.draw,clocks_throttle_reasons.active --format=csv -l 1 > $HOME/bench/$ts/sensors.csv &
+set sensor_pid $last_pid
+----
+
+Stap 4: benchmark met 10 herhalingen (L3).
+Duur: enkele minuten.
+Leest het model, schrijft een csv en een log.
+
+[source,fish]
+----
+llama-bench -m $HOME/bench/model.gguf -ngl 99 -p 512 -n 128 -r 10 -o csv > $HOME/bench/$ts/baseline_stock_cuda.csv 2> $HOME/bench/$ts/baseline_stock_cuda.log
+----
+
+Stap 5: sensorproces stoppen.
+Dit stopt alleen het proces uit stap 3.
+
+[source,fish]
+----
+kill $sensor_pid
+----
+
+Stap 6: controle zonder GPU-offload.
+Duur: langer dan stap 4, want CPU.
+Doel: laat zien dat de GPU het verschil maakt.
+
+[source,fish]
+----
+llama-bench -m $HOME/bench/model.gguf -ngl 0 -p 512 -n 128 -r 10 -o csv > $HOME/bench/$ts/baseline_cpu.csv 2> $HOME/bench/$ts/baseline_cpu.log
+----
+
+== Wat een geldig resultaat is
+
+- Alle 10 herhalingen voltooid, geen fout in het logbestand.
+- Standaarddeviatie rond het gemiddelde genoteerd.
+- Model plus KV-cache volledig in VRAM.
+  Controle: `nvidia-smi` toont geheugengebruik onder 11,9 GB tijdens de run.
+- `sensors.csv` toont geen aanhoudende throttling.
+  Een laptop kan bij hitte zakken in kloksnelheid.
+  Dat vertekent elke latere vergelijking.
+- Een tweede dag of een tweede sessie levert hetzelfde gemiddelde binnen de spreiding.
+  Eén sessie geeft geen spreidingsschatting over dagen.
+
+== Vier assen
+
+. Zwakste aanname: dat één sessie op één dag representatief is voor je laptop.
+  Thermiek, accu en achtergrondtaken verschuiven het getal.
+. Goedkoopste weerlegging: herhaal stap 4 een tweede keer en vergelijk de gemiddelden.
+  Verschillen ze meer dan de gemeten spreiding, dan meet je omgeving, geen stuurprogramma.
+. Wat breekt bij schaal: één model en één kwantisatie zeggen niets over andere.
+  Voor een bredere uitspraak meet je meerdere modelgroottes.
+. Kosten van ongelijk: een foute nulmeting maakt elke latere vergelijking waardeloos.
+  Het kost je wel tijd, maar geen hardware.
+
+== Beslisregel
+
+Pas als de baseline stabiel is, besluit je over een vergelijkingstest.
+Zo'n vergelijkingstest hoort niet op deze machine.
+Dit is je enige hoofdmachine, en een module-crash laat hem zonder GPU-stuurprogramma achter.
+
+Voor `nvdriver` op Linux geldt:
+
+- Geen bewijs voor `2f58` op laptop-silicium.
+- Een open issue meldt dat GSP-RM op een bare-metal 5080 nooit `GSP_INIT_DONE` stuurt (`nvdriver/nvdriver` issue 487).
+- De installatie wijzigt persistente systeeminstellingen (`/etc/modprobe.d`, `/etc/modules-load.d`).
+  Dat vraagt eerst jouw toestemming.
+
+Een vergelijking hoort in een wegwerp-VM met GPU-passthrough op een andere machine.
+Dat volgt `docs/GPU_BRINGUP_GUIDE.md`.
+
+== Open punten
+
+- Bestaat `llama-bench` al op CachyOS, of bouwen we `llama.cpp` zelf?
+- Welk model gebruik je als vast referentiemodel?
+- Kernelversie ontbreekt nog.
+- Wie stuurt het scherm aan, de iGPU of de NVIDIA-kaart?
+  Stap 1 legt dit vast.
+
+== Niet aangeraakt
+
+- Geen stuurprogramma, module of systeeminstelling.
+- Geen software geïnstalleerd.
+- Geen commando uit dit document uitgevoerd.
+- `nvdriver` niet gebouwd, niet geladen, niet getest.
+- Afhankelijk van een shallow clone van `nvdriver/nvdriver` op commit `297b1ee`.
+  Die clone bevat één commit, dus de geschiedenis is niet gecontroleerd.
